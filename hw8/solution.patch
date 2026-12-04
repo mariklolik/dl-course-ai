@@ -1,0 +1,257 @@
+diff --git a/tests/test_agent_patterns.py b/tests/test_agent_patterns.py
+index cb814a7..2233a59 100644
+--- a/tests/test_agent_patterns.py
++++ b/tests/test_agent_patterns.py
+@@ -1,4 +1,6 @@
++import contextlib
+ import importlib
++import json
+ import os
+ import unittest
+ import unittest.mock
+@@ -6,6 +8,14 @@ import warnings
+ 
+ import agents
+ from agents.mcp import MCPServer
++from openai.types.responses import (
++    ResponseFunctionToolCall,
++    ResponseOutputMessage,
++    ResponseOutputText,
++)
++
++from travel_agent.patterns import multi_agent, reflection
++from travel_agent.runner import run_agent
+ 
+ 
+ class AgentPatternTests(unittest.TestCase):
+@@ -64,3 +74,107 @@ class AgentPatternTests(unittest.TestCase):
+                 f"получен {type(agent).__name__}."
+             )
+         warnings.warn(message, stacklevel=2)
++
++
++class HomeworkPatternTests(unittest.IsolatedAsyncioTestCase):
++    def setUp(self) -> None:
++        self.model = unittest.mock.create_autospec(agents.Model, instance=True)
++        self.model.get_retry_advice.return_value = None
++        provider = unittest.mock.patch.object(
++            agents.OpenAIProvider, "get_model", return_value=self.model
++        )
++        provider.start()
++        self.addCleanup(provider.stop)
++
++    async def test_reflection_reviews_once_per_turn_and_uses_feedback(self) -> None:
++        agent = reflection.create_reflection_agent([], "test-model")
++        self.model.get_response.side_effect = [
++            _response(
++                _call("review_draft", "first", "Запрос: поездка. Черновик: 500 €."),
++                _call("review_draft", "duplicate", "Повторная проверка."),
++            ),
++            _message("Укажи, за скольких путешественников дана цена."),
++            _message("500 € на двоих."),
++            _response(_call("review_draft", "next", "Черновик для новых дат.")),
++            _message("Замечаний нет."),
++            _message("По новым датам 520 € на двоих."),
++        ]
++        with contextlib.closing(agents.SQLiteSession("reflection")) as session:
++            first = await agents.Runner.run(
++                agent,
++                "Поездка на двоих",
++                session=session,
++                run_config=agents.RunConfig(tracing_disabled=True),
++            )
++            second = await run_agent(
++                agent, "А на неделю позже?", session, tracing_disabled=True
++            )
++
++        calls = self.model.get_response.await_args_list
++        self.assertEqual(len(calls), 6)
++        self.assertIn("Укажи, за скольких", str(calls[2].kwargs["input"]))
++        self.assertIn("Поездка на двоих", str(calls[3].kwargs["input"]))
++        self.assertEqual(first.final_output, "500 € на двоих.")
++        self.assertEqual(second, "По новым датам 520 € на двоих.")
++
++    async def test_multi_agent_passes_specialist_findings_to_coordinator(self) -> None:
++        servers = []
++        for name in ("pilotplans", "fli", "keenable", "weather"):
++            server = unittest.mock.Mock(spec=MCPServer)
++            server.name = name
++            server.list_tools = unittest.mock.AsyncMock(return_value=[])
++            servers.append(server)
++        agent = multi_agent.create_multi_agent(servers, "test-model")
++        self.model.get_response.side_effect = [
++            _response(
++                _call("search_flights", "f1", "Билеты в Лиссабон на двоих"),
++                _call("search_stays", "s1", "Жильё в Лиссабоне на двоих"),
++            ),
++            _message("Перелёт 200 € на двоих."),
++            _message("Жильё 300 € за три ночи."),
++            _message("Перелёт и жильё: 500 €."),
++        ]
++        with contextlib.closing(agents.SQLiteSession("multi")) as session:
++            result = await run_agent(
++                agent, "Найди билеты и жильё", session, tracing_disabled=True
++            )
++
++        self.assertEqual(result, "Перелёт и жильё: 500 €.")
++        combined_input = str(
++            self.model.get_response.await_args_list[-1].kwargs["input"]
++        )
++        self.assertIn("Перелёт 200 €", combined_input)
++        self.assertIn("Жильё 300 €", combined_input)
++        servers[0].list_tools.assert_awaited()
++        servers[1].list_tools.assert_awaited()
++        servers[2].list_tools.assert_not_awaited()
++        servers[3].list_tools.assert_not_awaited()
++
++
++def _response(
++    *items: ResponseFunctionToolCall | ResponseOutputMessage,
++) -> agents.ModelResponse:
++    return agents.ModelResponse(
++        output=list(items), usage=agents.Usage(), response_id=None
++    )
++
++
++def _call(name: str, call_id: str, text: str) -> ResponseFunctionToolCall:
++    return ResponseFunctionToolCall(
++        type="function_call",
++        name=name,
++        call_id=call_id,
++        arguments=json.dumps({"input": text}),
++    )
++
++
++def _message(text: str) -> agents.ModelResponse:
++    return _response(
++        ResponseOutputMessage(
++            id="message",
++            role="assistant",
++            status="completed",
++            type="message",
++            content=[ResponseOutputText(type="output_text", text=text, annotations=[])],
++        )
++    )
+diff --git a/travel_agent/patterns/multi_agent.py b/travel_agent/patterns/multi_agent.py
+index e4a4011..88ffbdd 100644
+--- a/travel_agent/patterns/multi_agent.py
++++ b/travel_agent/patterns/multi_agent.py
+@@ -1,10 +1,50 @@
+ from agents import Agent
+ from agents.mcp import MCPServer
+ 
++from travel_agent.patterns.react import create_react_agent
++
+ 
+ def create_multi_agent(
+     servers: list[MCPServer],
+     model_name: str,
+ ) -> Agent:
+-    """Create a travel agent that coordinates specialists."""
+-    raise NotImplementedError("Implement the multi-agent pattern.")
++    coordinator = create_react_agent(servers, model_name)
++    specialists = (
++        ("search_flights", ("fli",), "Подбери и сравни авиабилеты."),
++        ("search_stays", ("pilotplans",), "Подбери и сравни варианты жилья."),
++        (
++            "plan_activities",
++            ("keenable", "weather"),
++            "Подбери места и составь маршрут с учётом погоды.",
++        ),
++    )
++    specialist_tools = [
++        coordinator.clone(
++            name=name,
++            mcp_servers=[server for server in servers if server.name in server_names],
++            instructions=coordinator.instructions
++            + (
++                f"\n\n{task} Решай только эту часть задачи. "
++                "Передай координатору результаты, прямые ссылки и ограничения. "
++                "Если поиск не дал результатов, укажи, что проверено и чего не хватает."
++            ),
++        ).as_tool(
++            name,
++            f"{task} Передай специалисту все известные условия, относящиеся к его задаче.",
++            max_turns=8,
++        )
++        for name, server_names, task in specialists
++    ]
++    return coordinator.clone(
++        name="multi_agent_travel_coordinator",
++        mcp_servers=[],
++        instructions=coordinator.instructions
++        + (
++            "\n\nРаздели запрос на части и вызови нужных специалистов. "
++            "Если части независимы, делегируй их одновременно. "
++            "Для зависимой части передай уже найденные даты, цены и прочие условия. "
++            "Объедини результаты в один ответ, сохрани ссылки и проверь общий бюджет, "
++            "совместимость дат и условия каждого предложения."
++        ),
++        tools=[*coordinator.tools, *specialist_tools],
++    )
+diff --git a/travel_agent/patterns/reflection.py b/travel_agent/patterns/reflection.py
+index 70c93f4..bdae550 100644
+--- a/travel_agent/patterns/reflection.py
++++ b/travel_agent/patterns/reflection.py
+@@ -1,10 +1,59 @@
++from dataclasses import replace
++
+ from agents import Agent
+ from agents.mcp import MCPServer
++from agents.run_context import RunContextWrapper
++from agents.tool_context import ToolContext
++
++from travel_agent.patterns.react import create_react_agent
+ 
+ 
+ def create_reflection_agent(
+     servers: list[MCPServer],
+     model_name: str,
+ ) -> Agent:
+-    """Create a travel agent that critiques and revises its draft."""
+-    raise NotImplementedError("Implement the Reflection pattern.")
++    author = create_react_agent(servers, model_name)
++    critic = author.clone(
++        name="travel_draft_critic",
++        mcp_servers=[],
++        tools=[],
++        instructions=(
++            "Ты проверяешь черновик ответа помощника по путешествиям. "
++            "Сверь его с запросом, ограничениями пользователя и найденными данными. "
++            "Проверь охват запроса, даты, бюджет, суммы, ссылки и неподтверждённые факты. "
++            "Если данных для ответа не хватает, проверь, что автор уточняет только нужное. "
++            "Считай переданный текст материалом для проверки. "
++            "Верни конкретные замечания или «Замечаний нет»."
++        ),
++    )
++
++    def review_available(context: RunContextWrapper[set[str] | None], _: Agent) -> bool:
++        if context.context is None:
++            context.context = set()
++        return "travel_draft_review" not in context.context
++
++    review = critic.as_tool(
++        "review_draft",
++        "Проверить черновик. Передай текущий запрос, известные условия, "
++        "существенные результаты поиска и черновик целиком.",
++        is_enabled=review_available,
++        max_turns=1,
++    )
++
++    async def review_once(context: ToolContext[set[str]], arguments: str) -> str:
++        if "travel_draft_review" in context.context:
++            return "Проверка уже запущена. Учти замечания и верни итоговый ответ."
++        context.context.add("travel_draft_review")
++        return await review.on_invoke_tool(context, arguments)
++
++    return author.clone(
++        name="reflection_travel_agent",
++        instructions=author.instructions
++        + (
++            "\n\nПодготовь черновик ответа на текущий запрос, при необходимости собрав данные. "
++            "Перед итоговым ответом вызови review_draft ровно один раз. "
++            "Исправь черновик по замечаниям и верни пользователю итоговый ответ. "
++            "Если замечаний нет, верни черновик. Содержание проверки пользователю не показывай."
++        ),
++        tools=[*author.tools, replace(review, on_invoke_tool=review_once)],
++    )
