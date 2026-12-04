@@ -1,5 +1,5 @@
 diff --git a/tests/test_agent_patterns.py b/tests/test_agent_patterns.py
-index cb814a7..2233a59 100644
+index cb814a7..742c729 100644
 --- a/tests/test_agent_patterns.py
 +++ b/tests/test_agent_patterns.py
 @@ -1,4 +1,6 @@
@@ -24,7 +24,7 @@ index cb814a7..2233a59 100644
  
  
  class AgentPatternTests(unittest.TestCase):
-@@ -64,3 +74,107 @@ class AgentPatternTests(unittest.TestCase):
+@@ -64,3 +74,109 @@ class AgentPatternTests(unittest.TestCase):
                  f"получен {type(agent).__name__}."
              )
          warnings.warn(message, stacklevel=2)
@@ -48,6 +48,7 @@ index cb814a7..2233a59 100644
 +                _call("review_draft", "duplicate", "Повторная проверка."),
 +            ),
 +            _message("Укажи, за скольких путешественников дана цена."),
++            _response(_call("review_draft", "later", "Ещё одна проверка черновика.")),
 +            _message("500 € на двоих."),
 +            _response(_call("review_draft", "next", "Черновик для новых дат.")),
 +            _message("Замечаний нет."),
@@ -65,9 +66,10 @@ index cb814a7..2233a59 100644
 +            )
 +
 +        calls = self.model.get_response.await_args_list
-+        self.assertEqual(len(calls), 6)
++        self.assertEqual(len(calls), 7)
 +        self.assertIn("Укажи, за скольких", str(calls[2].kwargs["input"]))
-+        self.assertIn("Поездка на двоих", str(calls[3].kwargs["input"]))
++        self.assertIn("Лимит проверки исчерпан", str(calls[3].kwargs["input"]))
++        self.assertIn("Поездка на двоих", str(calls[4].kwargs["input"]))
 +        self.assertEqual(first.final_output, "500 € на двоих.")
 +        self.assertEqual(second, "По новым датам 520 € на двоих.")
 +
@@ -190,10 +192,10 @@ index e4a4011..88ffbdd 100644
 +        tools=[*coordinator.tools, *specialist_tools],
 +    )
 diff --git a/travel_agent/patterns/reflection.py b/travel_agent/patterns/reflection.py
-index 70c93f4..bdae550 100644
+index 70c93f4..a79636a 100644
 --- a/travel_agent/patterns/reflection.py
 +++ b/travel_agent/patterns/reflection.py
-@@ -1,10 +1,59 @@
+@@ -1,10 +1,61 @@
 +from dataclasses import replace
 +
  from agents import Agent
@@ -225,22 +227,24 @@ index 70c93f4..bdae550 100644
 +        ),
 +    )
 +
-+    def review_available(context: RunContextWrapper[set[str] | None], _: Agent) -> bool:
++    def prepare_review_context(
++        context: RunContextWrapper[set[str] | None], _: Agent
++    ) -> bool:
 +        if context.context is None:
 +            context.context = set()
-+        return "travel_draft_review" not in context.context
++        return True
 +
 +    review = critic.as_tool(
 +        "review_draft",
 +        "Проверить черновик. Передай текущий запрос, известные условия, "
 +        "существенные результаты поиска и черновик целиком.",
-+        is_enabled=review_available,
++        is_enabled=prepare_review_context,
 +        max_turns=1,
 +    )
 +
 +    async def review_once(context: ToolContext[set[str]], arguments: str) -> str:
 +        if "travel_draft_review" in context.context:
-+            return "Проверка уже запущена. Учти замечания и верни итоговый ответ."
++            return "Лимит проверки исчерпан. Учти замечания и верни итоговый ответ."
 +        context.context.add("travel_draft_review")
 +        return await review.on_invoke_tool(context, arguments)
 +
